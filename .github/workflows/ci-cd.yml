@@ -1,0 +1,112 @@
+name: CI/CD & Security Pipeline
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  quality-and-unit:
+    name: Lint, Typecheck, Unit & Dependency Audit
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: "npm"
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm run lint
+      - run: npm run test:unit
+      - name: Audit npm dependencies
+        run: npm audit --audit-level=high
+
+  integration-tests:
+    name: PostgreSQL Integration Tests
+    runs-on: ubuntu-latest
+    needs: quality-and-unit
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: cvuser
+          POSTGRES_PASSWORD: cvpassword
+          POSTGRES_DB: cvdb
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 5
+    env:
+      DATABASE_URL: postgresql://cvuser:cvpassword@localhost:5432/cvdb
+      DIRECT_URL: postgresql://cvuser:cvpassword@localhost:5432/cvdb
+      SESSION_SECRET: ci-integration-secret-at-least-32-characters-long
+      ADMIN_EMAIL: admin@victorgonzalez.dev
+      ADMIN_PASSWORD: ChangeMeStrongPassword!2026
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: "npm"
+      - run: npm ci
+      - run: npx drizzle-kit push --force
+      - run: npm run db:seed
+      - run: npm run test:integration
+
+  e2e-and-security:
+    name: Playwright E2E, SAST & OWASP ZAP
+    runs-on: ubuntu-latest
+    needs: integration-tests
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: cvuser
+          POSTGRES_PASSWORD: cvpassword
+          POSTGRES_DB: cvdb
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 5
+    env:
+      DATABASE_URL: postgresql://cvuser:cvpassword@localhost:5432/cvdb
+      DIRECT_URL: postgresql://cvuser:cvpassword@localhost:5432/cvdb
+      SESSION_SECRET: ci-e2e-secret-at-least-32-characters-long-12345
+      ADMIN_EMAIL: admin@victorgonzalez.dev
+      ADMIN_PASSWORD: ChangeMeStrongPassword!2026
+      NEXT_PUBLIC_SITE_URL: http://127.0.0.1:3000
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: "npm"
+      - run: npm ci
+      - run: npx drizzle-kit push --force
+      - run: npm run db:seed
+      - run: npm run build
+      - run: npx playwright install --with-deps chromium
+      - run: npm run test:e2e
+
+      - name: Semgrep SAST Scan
+        uses: returntocorp/semgrep-action@v1
+        continue-on-error: true
+        with:
+          config: p/typescript p/nextjs p/owasp-top-ten
+
+      - name: OWASP ZAP Baseline Scan
+        if: always()
+        run: |
+          npm run start &
+          SERVER_PID=$!
+          npx wait-on http://127.0.0.1:3000/api/health || sleep 8
+          docker run --rm --network host ghcr.io/zaproxy/zaproxy:stable zap-baseline.py -t http://127.0.0.1:3000 -I || true
+          kill $SERVER_PID || true
